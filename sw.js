@@ -1,8 +1,9 @@
-const CACHE_NAME = 'ppl-pro-coach-v1';
+const CACHE_NAME = 'ppl-pro-coach-v2';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
+  './svg_diagrams.js',
   './data.js',
   './app.js',
   './manifest.json',

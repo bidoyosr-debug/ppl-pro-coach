@@ -44,6 +44,18 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Generate custom PPL Android launcher icons
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin >/dev/null
+          for spec in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+            dir="android/app/src/main/res/${spec%%:*}"
+            sz="${spec##*:}"
+            mkdir -p "$dir"
+            rsvg-convert -w "$sz" -h "$sz" icon.svg -o "$dir/ic_launcher.png"
+            cp "$dir/ic_launcher.png" "$dir/ic_launcher_round.png"
+            cp "$dir/ic_launcher.png" "$dir/ic_launcher_foreground.png"
+          done
+
       - name: Build Debug APK
         working-directory: android
         run: |

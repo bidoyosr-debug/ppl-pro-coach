@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#09090b" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>PPL PRO Coach — خطة التحول</title>
+  <title>PPL PRO Coach</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="stylesheet" href="./styles.css" />
@@ -20,12 +20,12 @@
           <div class="brand-title">PPL PRO Coach</div>
           <div class="brand-sub">
             <span class="dot-online"></span>
-            <span id="offlineStatus">أوفلاين 100% — الحفظ تلقائي</span>
+            <span id="workoutClock">⏱ 00:00</span>
           </div>
         </div>
       </div>
       <div class="header-actions">
-        <button class="icon-btn primary" id="copyReportBtn" title="نسخ تقريري للكوتش">📋 تقريري</button>
+        <button class="icon-btn primary" id="copyReportBtn">📋 تقريري</button>
         <button class="icon-btn" id="installBtn" style="display:none;">📲 تثبيت</button>
       </div>
     </div>
@@ -36,7 +36,7 @@
     <section class="tab-panel active" id="tab-workout">
       <div class="seg-bar" id="programToggle">
         <button class="seg-btn active" data-prog="vol2">PPL VOL.2 (الأصلي)</button>
-        <button class="seg-btn" data-prog="vol3">PPL VOL.3 (المعدّل للفتق)</button>
+        <button class="seg-btn" data-prog="vol3">PPL VOL.3 (الأخف)</button>
       </div>
 
       <div class="day-pills" id="dayPills"></div>
@@ -46,22 +46,24 @@
       <div id="exercisesList"></div>
 
       <div class="card">
-        <div class="card-title">📝 ملاحظة الجلسة (فتق / ركبة / طاقة)</div>
-        <textarea class="text-input" id="sessionNote" placeholder="مثلاً: زاوية البنش مريحة، مفيش ألم في الأربية، الركبة كويسة على إنكلاين 2..."></textarea>
+        <div class="card-title">📝 ملاحظة الجلسة</div>
+        <textarea class="text-input" id="sessionNote" placeholder="مثلاً: طاقة عالية، مفيش شد في الأربية، ركبة كويسة..."></textarea>
         <div class="btn-row" style="margin-top:10px;">
-          <button class="btn emerald" id="saveSessionBtn">✅ حفظ الجلسة في السجل</button>
-          <button class="btn" id="resetChecksBtn">↺ إعادة ضبط علامات الصح</button>
+          <button class="btn emerald" id="saveSessionBtn">🏁 إنهاء وحفظ الجلسة</button>
+          <button class="btn" id="resetChecksBtn">↺ تصفير الصح</button>
         </div>
       </div>
+
+      <div id="postWorkoutSummary"></div>
     </section>
 
-    <!-- TAB 2: OVERVIEW & INBODY -->
-    <section class="tab-panel" id="tab-overview"></section>
+    <!-- TAB 2: EVALUATION & INBODY -->
+    <section class="tab-panel" id="tab-eval"></section>
 
     <!-- TAB 3: DIET & CARDIO -->
     <section class="tab-panel" id="tab-diet"></section>
 
-    <!-- TAB 4: HERNIA SAFETY -->
+    <!-- TAB 4: CORE SAFETY -->
     <section class="tab-panel" id="tab-safety"></section>
 
     <!-- TAB 5: HISTORY & DATA -->
@@ -90,17 +92,17 @@
         <span class="ico">🏋️</span>
         <span>التمرين</span>
       </button>
-      <button class="nav-btn" data-tab="overview">
-        <span class="ico">📊</span>
-        <span>InBody</span>
+      <button class="nav-btn" data-tab="eval">
+        <span class="ico">🩺</span>
+        <span>التقييم</span>
       </button>
       <button class="nav-btn" data-tab="diet">
         <span class="ico">🍽️</span>
-        <span>الأكل والكارديو</span>
+        <span>الأكل</span>
       </button>
       <button class="nav-btn" data-tab="safety">
         <span class="ico">🛡️</span>
-        <span>الفتق</span>
+        <span>الأمان</span>
       </button>
       <button class="nav-btn" data-tab="history">
         <span class="ico">📁</span>
@@ -113,6 +115,7 @@
   <input type="file" id="jsonImportInput" class="file-input-hidden" accept=".json,application/json" />
   <div class="toast" id="toast"></div>
 
+  <script src="./svg_diagrams.js"></script>
   <script src="./data.js"></script>
   <script src="./app.js"></script>
 </body>

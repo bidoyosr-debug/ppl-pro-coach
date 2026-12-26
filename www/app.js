@@ -1,31 +1,38 @@
 (() => {
   const DATA = window.APP_DATA;
-  const STORE_KEY = 'ppl_pro_coach_state_v1';
+  const STORE_KEY = 'ppl_pro_coach_state_v2';
 
   const defaultState = () => ({
     program: 'vol2',
     dayId: 'push1',
-    logs: {},           // exId -> [{ w: '', r: '', done: false }]
+    logs: {},            // exId -> [{ w: '', r: '', done: false }]
+    prevLogs: {},        // exId -> [{ w: '', r: '' }] from last saved session
+    bestPRs: {},         // exId -> { w: number, r: number, date: string }
+    swapped: {},         // exId -> boolean
     sessionNote: '',
-    history: [],        // [{ id, date, program, dayId, dayName, totalSetsDone, note, exercises }]
+    history: [],
     weighIns: [
       { date: '2026-09-15', weight: 119.3 },
       { date: '2026-10-26', weight: 113.2 },
       { date: '2026-12-13', weight: 104.7 }
     ],
-    dailyByDate: {}     // 'YYYY-MM-DD' -> { waterL: 0, checks: {} }
+    inbodyEntries: [...DATA.inbody.history],
+    dailyByDate: {}
   });
 
   let state = loadState();
-  let mediaUrls = {}; // exId -> { url, type }
+  let mediaUrls = {};
   let pendingMediaExId = null;
   let restTimer = null;
   let restLeft = 120;
+  let workoutStartMs = null;
+  let workoutClockTimer = null;
   let deferredInstallPrompt = null;
 
   function loadState() {
     try {
-      const raw = localStorage.getItem(STORE_KEY);
+      // Migrate v1 if exists
+      const raw = localStorage.getItem(STORE_KEY) || localStorage.getItem('ppl_pro_coach_state_v1');
       if (!raw) return defaultState();
       const parsed = JSON.parse(raw);
       return { ...defaultState(), ...parsed };
@@ -44,17 +51,12 @@
 
   function todayStr() {
     const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
   function getTodayObj() {
     const key = todayStr();
-    if (!state.dailyByDate[key]) {
-      state.dailyByDate[key] = { waterL: 0, checks: {} };
-    }
+    if (!state.dailyByDate[key]) state.dailyByDate[key] = { waterL: 0, checks: {} };
     return state.dailyByDate[key];
   }
 
@@ -63,7 +65,7 @@
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(el._t);
-    el._t = setTimeout(() => el.classList.remove('show'), 2300);
+    el._t = setTimeout(() => el.classList.remove('show'), 2400);
   }
 
   function esc(str) {
@@ -72,6 +74,20 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  // ===== Workout Duration Clock =====
+  function ensureWorkoutClock() {
+    if (workoutStartMs) return;
+    workoutStartMs = Date.now();
+    clearInterval(workoutClockTimer);
+    workoutClockTimer = setInterval(() => {
+      const sec = Math.floor((Date.now() - workoutStartMs) / 1000);
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      const el = document.getElementById('workoutClock');
+      if (el) el.textContent = `⏱ ${m}:${s}`;
+    }, 1000);
   }
 
   // ===== IndexedDB for custom offline gym videos/GIFs/photos =====
@@ -84,8 +100,7 @@
       if (!('indexedDB' in window)) return resolve(null);
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
+        if (!req.result.objectStoreNames.contains(DB_STORE)) req.result.createObjectStore(DB_STORE);
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
@@ -118,18 +133,13 @@
     idb = await openMediaDB();
     if (!idb) return;
     const tx = idb.transaction(DB_STORE, 'readonly');
-    const store = tx.objectStore(DB_STORE);
-    const req = store.openCursor();
+    const req = tx.objectStore(DB_STORE).openCursor();
     await new Promise((resolve) => {
       req.onsuccess = () => {
         const cur = req.result;
         if (!cur) return resolve();
-        const val = cur.value;
-        if (val && val.blob) {
-          mediaUrls[cur.key] = {
-            url: URL.createObjectURL(val.blob),
-            type: val.type || ''
-          };
+        if (cur.value && cur.value.blob) {
+          mediaUrls[cur.key] = { url: URL.createObjectURL(cur.value.blob), type: cur.value.type || '' };
         }
         cur.continue();
       };
@@ -139,9 +149,7 @@
 
   // ===== Rest Timer =====
   function formatTime(sec) {
-    const m = String(Math.floor(sec / 60)).padStart(2, '0');
-    const s = String(sec % 60).padStart(2, '0');
-    return `${m}:${s}`;
+    return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
   }
 
   function playBeep() {
@@ -188,7 +196,7 @@
     updateRestUI();
   }
 
-  // ===== Exercise Logging & Smart Progression =====
+  // ===== Exercise Logging, PRs & Smart Progression =====
   function ensureExerciseLogs(ex) {
     if (!state.logs[ex.id] || !Array.isArray(state.logs[ex.id])) {
       state.logs[ex.id] = Array.from({ length: ex.sets }, () => ({
@@ -203,48 +211,59 @@
     return state.logs[ex.id];
   }
 
+  function checkPR(ex, rows) {
+    const prevBest = state.bestPRs[ex.id];
+    let bestNow = null;
+    rows.forEach((row) => {
+      const w = parseFloat(row.w);
+      const r = parseInt(row.r, 10);
+      if (!Number.isNaN(w) && !Number.isNaN(r) && w > 0 && r > 0) {
+        if (!bestNow || w > bestNow.w || (w === bestNow.w && r > bestNow.r)) {
+          bestNow = { w, r };
+        }
+      }
+    });
+    if (!bestNow) return false;
+    if (!prevBest) return false;
+    return bestNow.w > prevBest.w || (bestNow.w === prevBest.w && bestNow.r > prevBest.r);
+  }
+
   function getVerdict(ex, rows) {
-    if (ex.hernia === 'danger') {
-      return { cls: 'down', text: '⚠ انتبه للفتق: راقب أي شد بالأربية وتنفس بزفير مستمر ولا تزد الوزن بدون إذن طبي.' };
+    if (ex.safety === 'danger') {
+      return { cls: 'down', text: '⚠ انتبه لأمان الجذع والبطن: اتنفس بزفير سلس وممنوع كتم النفس أو زيادة الحمل.' };
     }
     const filled = rows.filter((x) => x.r !== '' && !Number.isNaN(Number(x.r)));
     if (filled.length === 0) {
-      return { cls: '', text: `الهدف: ${ex.sets} × ${ex.repText} | اترك ${ex.rir} قبل الفشل.` };
+      return { cls: '', text: `التارجت: ${ex.sets} × ${ex.repText} | سيب ${ex.rir} قبل الفشل` };
     }
     const reps = filled.map((x) => Number(x.r));
     const allHitTop = filled.length >= ex.sets && reps.every((r) => r >= ex.repMax);
     const anyBelow = reps.some((r) => r < ex.repMin);
     if (allHitTop) {
-      return { cls: 'up', text: '✅ ممتاز! حققت سقف العدات في كل المجموعات — زد الوزن/البلاطة المرة الجاية!' };
+      return { cls: 'up', text: '✅ كفو! جبت سقف العدات في كل المجموعات — زوّد الوزن/البلاطة المرة الجاية!' };
     }
     if (anyBelow) {
-      return { cls: 'down', text: `⚠ أقل من الحد الأدنى (${ex.repMin} عدة) — الوزن تقيل، نزّله خطوة وكبّر عدات اللي قبله.` };
+      return { cls: 'down', text: `⚠ أقل من ${ex.repMin} عدات: الوزن تقيل، نزّله خطوة وجرّب توصل ${ex.repMax + 2} عدة أو نزول 3 ثواني على الوزن اللي قبله.` };
     }
-    return { cls: 'hold', text: `↗ ثبّت الوزن وحاول تزود عدة واحدة الجلسة الجاية (المدى: ${ex.repText}).` };
+    return { cls: 'hold', text: `↗ ممتاز! ثبّت الوزن وحاول تزوّد عدة زيادة الجلسة الجاية (المدى: ${ex.repText}).` };
   }
 
-  // ===== Render Workout Tab =====
+  // ===== Render Workout Tab (Clean Hevy-Style) =====
   function renderWorkout() {
     const prog = DATA.programs[state.program] || DATA.programs.vol2;
     const day = prog.days.find((d) => d.id === state.dayId) || prog.days[0];
     state.dayId = day.id;
 
-    // Toggle buttons
     document.querySelectorAll('#programToggle .seg-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.prog === state.program);
     });
 
-    // Day pills
     document.getElementById('dayPills').innerHTML = prog.days.map((d) => `
       <button class="day-pill ${d.id === day.id ? 'active' : ''}" data-day="${d.id}">${esc(d.name)}</button>
     `).join('');
 
-    // Summary
     const totalSets = day.exercises.reduce((s, e) => s + e.sets, 0);
-    const doneSets = day.exercises.reduce((s, e) => {
-      const rows = ensureExerciseLogs(e);
-      return s + rows.filter((x) => x.done).length;
-    }, 0);
+    const doneSets = day.exercises.reduce((s, e) => s + ensureExerciseLogs(e).filter((x) => x.done).length, 0);
     const pct = totalSets ? Math.round((doneSets / totalSets) * 100) : 0;
 
     document.getElementById('daySummaryCard').innerHTML = `
@@ -252,62 +271,70 @@
         <span>${esc(day.name)} — ${esc(day.arabic)}</span>
         <span class="badge emerald">${esc(prog.title)}</span>
       </div>
-      <div class="card-sub" style="margin-bottom:10px;">${esc(day.focus)} • الزمن المتوقع: ${esc(day.estMin)} • ${totalSets} مجموعة</div>
+      <div class="card-sub" style="margin-bottom:10px;">${esc(day.focus)} • ${esc(day.estMin)}</div>
       <div class="bar-row" style="margin-bottom:0;">
-        <div class="bar-head"><span>تقدم الجلسة اليوم</span><strong class="c-emerald">${doneSets} / ${totalSets} مجموعة (${pct}%)</strong></div>
+        <div class="bar-head"><span>تقدم الجلسة</span><strong class="c-emerald">${doneSets} / ${totalSets} مجموعة (${pct}%)</strong></div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
       </div>
     `;
 
-    // Exercises
     document.getElementById('exercisesList').innerHTML = day.exercises.map((ex, idx) => {
       const rows = ensureExerciseLogs(ex);
+      const prevRows = state.prevLogs[ex.id] || [];
       const verdict = getVerdict(ex, rows);
+      const isPR = checkPR(ex, rows);
+      const isSwapped = Boolean(state.swapped[ex.id] && ex.swap);
+      const displayName = isSwapped ? ex.swap.name : ex.name;
+      const displayAr = isSwapped ? ex.swap.arName : ex.arName;
       const media = mediaUrls[ex.id];
-      const herniaBadge = ex.hernia === 'danger'
-        ? '<span class="badge rose">⚠ خطر للفتق</span>'
-        : ex.hernia === 'caution'
-          ? '<span class="badge amber">⚠ حذر للفتق</span>'
-          : '<span class="badge emerald">✓ آمن للفتق</span>';
+
+      const safetyBadge = ex.safety === 'danger'
+        ? '<span class="badge rose">⚠ حذر للبطن</span>'
+        : ex.safety === 'caution'
+          ? '<span class="badge amber">⚠ انتبه للجذع</span>'
+          : '';
 
       const mediaHtml = media
         ? `<div class="media-box">
              ${media.type.startsWith('video')
                ? `<video src="${media.url}" controls loop muted playsinline></video>`
-               : `<img src="${media.url}" alt="${esc(ex.name)}" />`}
+               : `<img src="${media.url}" alt="${esc(displayName)}" />`}
            </div>`
         : '';
 
+      const prevText = prevRows.length
+        ? `المرة اللي فاتت: ${prevRows.map((p) => `${p.w || '-'}×${p.r || '-'}`).join(' | ')}`
+        : (ex.lastWeight ? `آخر وزن مسجل: ${ex.lastWeight}` : '');
+
       return `
-        <article class="ex-card ${ex.hernia === 'danger' ? 'has-danger' : ex.hernia === 'caution' ? 'has-caution' : ''}" data-ex="${ex.id}">
-          <div class="ex-head">
-            <div>
-              <div class="ex-title">${idx + 1}. ${esc(ex.name)}</div>
-              <div class="ex-ar">${esc(ex.arName)} • ${esc(ex.muscle)}</div>
+        <article class="ex-card ${ex.safety === 'danger' ? 'has-danger' : ex.safety === 'caution' ? 'has-caution' : ''}" data-ex="${ex.id}">
+          <div class="ex-top-row">
+            ${window.getExerciseVisual ? window.getExerciseVisual(ex.id, ex.muscle) : ''}
+            <div class="ex-head-info">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <div class="ex-title">${idx + 1}. ${esc(displayName)}</div>
+                ${isPR ? '<span class="pr-pill">🏆 PR!</span>' : ''}
+              </div>
+              <div class="ex-ar">${esc(displayAr)} • ${esc(ex.muscle)}</div>
+              <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;">
+                <span class="badge">${ex.sets} × ${esc(ex.repText)}</span>
+                <span class="badge sky">${esc(ex.rir)}</span>
+                ${safetyBadge}
+                ${ex.swap ? `<button class="swap-btn" data-swap="${ex.id}">${isSwapped ? '↩ الأصلي' : '⇄ بديل آمن'}</button>` : ''}
+              </div>
             </div>
-            ${herniaBadge}
           </div>
 
-          <div class="ex-meta">
-            <span class="badge">${ex.sets} × ${esc(ex.repText)}</span>
-            <span class="badge sky">${esc(ex.rir)}</span>
-            <span class="badge">راحة ${Math.round(ex.restSec)}ث</span>
-            ${ex.lastWeight ? `<span class="badge amber">آخر وزن: ${esc(ex.lastWeight)}</span>` : ''}
-          </div>
-
-          ${ex.herniaNote ? `<div class="callout ${ex.hernia === 'danger' ? 'red' : 'amber'}">${esc(ex.herniaNote)}</div>` : ''}
-
+          ${isSwapped ? `<div class="callout sky"><strong>البديل المفعّل:</strong> ${esc(ex.swap.note)}</div>` : ''}
+          ${ex.safetyNote ? `<div class="callout ${ex.safety === 'danger' ? 'red' : 'amber'}">${esc(ex.safetyNote)}</div>` : ''}
           ${mediaHtml}
 
-          <div class="media-actions">
-            <a class="btn-link yt" href="${esc(ex.ytUrl)}" target="_blank" rel="noopener">▶ شرح YouTube</a>
-            <button class="btn-link upload" data-upload="${ex.id}">📷 ${media ? 'تغيير' : 'أضف'} فيديو/GIF من جيمك</button>
-            ${media ? `<button class="btn-link remove-media" data-del-media="${ex.id}">حذف</button>` : ''}
-          </div>
+          <div class="compact-setup"><strong>🪑 ظبطة الكرسي:</strong> ${esc(ex.setup)}</div>
+          ${prevText ? `<div class="prev-ghost">${esc(prevText)}</div>` : ''}
 
           <div class="sets-header">
             <span>م</span>
-            <span>الوزن (${esc(ex.unitHint || 'كجم/بلاطة')})</span>
+            <span>الوزن (${esc(ex.unitHint || 'كجم')})</span>
             <span>العدات (${esc(ex.repText)})</span>
             <span>تم</span>
           </div>
@@ -315,8 +342,8 @@
             ${rows.map((r, sIdx) => `
               <div class="set-row ${r.done ? 'done' : ''}">
                 <div class="set-num">${sIdx + 1}</div>
-                <input class="set-input" type="text" inputmode="decimal" placeholder="${esc(ex.lastWeight || 'وزن/بلاطة')}" value="${esc(r.w)}" data-ex="${ex.id}" data-set="${sIdx}" data-field="w" />
-                <input class="set-input" type="number" inputmode="numeric" placeholder="${ex.repMin}-${ex.repMax}" value="${esc(r.r)}" data-ex="${ex.id}" data-set="${sIdx}" data-field="r" />
+                <input class="set-input" type="text" inputmode="decimal" placeholder="${esc(prevRows[sIdx]?.w || ex.lastWeight || 'وزن/بلاطة')}" value="${esc(r.w)}" data-ex="${ex.id}" data-set="${sIdx}" data-field="w" />
+                <input class="set-input" type="number" inputmode="numeric" placeholder="${esc(prevRows[sIdx]?.r || ex.repMin + '-' + ex.repMax)}" value="${esc(r.r)}" data-ex="${ex.id}" data-set="${sIdx}" data-field="r" />
                 <button class="set-check" data-check-ex="${ex.id}" data-check-set="${sIdx}" data-rest="${ex.restSec}">${r.done ? '✓' : '○'}</button>
               </div>
             `).join('')}
@@ -324,13 +351,16 @@
 
           <div class="verdict ${verdict.cls}" id="verdict-${ex.id}">${esc(verdict.text)}</div>
 
-          <div class="callout green"><strong>🪑 ظبطة الكرسي / الجهاز:</strong> ${esc(ex.setup)}</div>
-
           <details class="form-details">
-            <summary><span>🎯 الأداء الصحيح والأخطاء ومتى تزيد الوزن</span><span>⌄</span></summary>
-            <div class="callout"><strong>الأداء والزاوية:</strong> ${esc(ex.form)}</div>
-            <div class="callout red"><strong>🚫 أخطاء لا تفعلها:</strong> ${esc(ex.mistakes)}</div>
-            <div class="callout sky"><strong>↗ متى تزيد الوزن:</strong> ${esc(ex.progression)}</div>
+            <summary><span>📖 الشرح بالعامية + الأخطاء + فيديو/صورة جيمك</span><span>⌄</span></summary>
+            <div class="callout"><strong>🎯 إزاي تلعبها صح:</strong> ${esc(ex.form)}</div>
+            <div class="callout red"><strong>🚫 أخطاء تبعد عنها:</strong> ${esc(ex.mistakes)}</div>
+            <div class="callout sky"><strong>↗ إمتى تزوّد الوزن:</strong> ${esc(ex.progression)}</div>
+            <div class="media-actions" style="margin-top:8px;">
+              <a class="btn-link yt" href="${esc(ex.ytUrl)}" target="_blank" rel="noopener">▶ فيديو شرح (YouTube)</a>
+              <button class="btn-link upload" data-upload="${ex.id}">📷 ${media ? 'تغيير' : 'أضف'} صورة/فيديو من جيمك</button>
+              ${media ? `<button class="btn-link remove-media" data-del-media="${ex.id}">حذف</button>` : ''}
+            </div>
           </details>
         </article>
       `;
@@ -339,11 +369,11 @@
     document.getElementById('sessionNote').value = state.sessionNote || '';
   }
 
-  // ===== Render Overview & InBody Tab =====
+  // ===== Render Evaluation & InBody Tab =====
   function buildWeightSvg() {
     const pts = [...state.weighIns].sort((a, b) => a.date.localeCompare(b.date));
-    if (pts.length < 2) return '<div class="card-sub">أضف وزنين على الأقل لعرض المنحنى.</div>';
-    const W = 620, H = 190, padL = 42, padR = 16, padT = 18, padB = 30;
+    if (pts.length < 2) return '<div class="card-sub">سجّل وزنين على الأقل لعرض المنحنى.</div>';
+    const W = 620, H = 185, padL = 42, padR = 16, padT = 18, padB = 30;
     const minW = Math.min(...pts.map((p) => p.weight)) - 2;
     const maxW = Math.max(...pts.map((p) => p.weight)) + 2;
     const x = (i) => padL + (i / (pts.length - 1)) * (W - padL - padR);
@@ -374,62 +404,135 @@
     `;
   }
 
-  function renderOverview() {
-    const p = DATA.profile;
-    const ib = DATA.inbody;
-    const sorted = [...state.weighIns].sort((a, b) => a.date.localeCompare(b.date));
-    const latestW = sorted.length ? sorted[sorted.length - 1].weight : p.inbodyLatestWeight;
+  function evaluateSessionAndStatus() {
+    const prog = DATA.programs[state.program];
+    const day = prog.days.find((d) => d.id === state.dayId) || prog.days[0];
+    let totalSets = 0, doneSets = 0, prs = 0, tooHeavy = [], readyUp = [], riskyExercises = [];
 
-    let rateMsg = '';
-    if (sorted.length >= 2) {
-      const a = sorted[sorted.length - 2];
-      const b = sorted[sorted.length - 1];
-      const days = Math.max(1, (new Date(b.date) - new Date(a.date)) / 86400000);
-      const weeklyRate = ((a.weight - b.weight) / days) * 7;
-      if (weeklyRate > 1.2) {
-        rateMsg = `<div class="callout red">⚠ معدل النزول الأخير: <strong>${weeklyRate.toFixed(2)} كجم/أسبوع</strong> (أسرع من 1.2 كجم). راجع الكوتش لرفع السعرات قليلاً لحماية العضلات!</div>`;
-      } else if (weeklyRate > 0) {
-        rateMsg = `<div class="callout green">✅ معدل النزول الأخير: <strong>${weeklyRate.toFixed(2)} كجم/أسبوع</strong> — مثالي لحرق الدهون والحفاظ على العضلات.</div>`;
-      } else {
-        rateMsg = `<div class="callout amber">معدل التغير الأخير: ${weeklyRate.toFixed(2)} كجم/أسبوع. تابع الوزن الأسبوعي الصباحي مع ثبات الأكل والمياه.</div>`;
+    day.exercises.forEach((ex) => {
+      totalSets += ex.sets;
+      const rows = ensureExerciseLogs(ex);
+      doneSets += rows.filter((r) => r.done).length;
+      if (checkPR(ex, rows)) prs++;
+      const filled = rows.filter((r) => r.r !== '' && !Number.isNaN(Number(r.r)));
+      if (filled.length) {
+        const reps = filled.map((x) => Number(x.r));
+        if (reps.some((r) => r < ex.repMin)) tooHeavy.push(ex.name);
+        if (filled.length >= ex.sets && reps.every((r) => r >= ex.repMax)) readyUp.push(ex.name);
       }
+      if (ex.safety === 'danger' && !state.swapped[ex.id] && rows.some((r) => r.done)) {
+        riskyExercises.push(ex.name);
+      }
+    });
+
+    const sortedW = [...state.weighIns].sort((a, b) => a.date.localeCompare(b.date));
+    let weeklyRate = null;
+    if (sortedW.length >= 2) {
+      const a = sortedW[sortedW.length - 2];
+      const b = sortedW[sortedW.length - 1];
+      const days = Math.max(1, (new Date(b.date) - new Date(a.date)) / 86400000);
+      weeklyRate = ((a.weight - b.weight) / days) * 7;
     }
 
-    document.getElementById('tab-overview').innerHTML = `
+    const tObj = getTodayObj();
+    let score = 70;
+    const issues = [];
+    const wins = [];
+
+    if (doneSets > 0) {
+      const comp = doneSets / Math.max(1, totalSets);
+      score += Math.round(comp * 20);
+      if (comp >= 0.9) wins.push(`التزام ممتاز في حصة ${day.name} (${doneSets}/${totalSets} مجموعة).`);
+      else if (comp < 0.6) issues.push({ title: 'المجموعات غير مكتملة', impact: 'لو الحصة بتخلص منك بنص المجموعات يبقى حجم التدريب أو قلة النوم مأثرين على الاستشفاء.' });
+    }
+    if (prs > 0) {
+      score += 10;
+      wins.push(`كسرت ${prs} رقم قياسي (PR) النهاردة — ده أقوى دليل إنك بتبني/بتحافظ على العضل وقت الخسسان!`);
+    }
+    if (tooHeavy.length) {
+      score -= 8;
+      issues.push({ title: `أوزان أتقل من المدى في: ${tooHeavy.join('، ')}`, impact: 'النزول تحت الرينج بيجبرك تكتم نفسك وتبوظ التكنيك؛ نزّل الوزن خطوة عشان تكسب عضل بأمان.' });
+    }
+    if (riskyExercises.length) {
+      score -= 7;
+      issues.push({ title: `لعبت تمارين ضغط عالي على البطن: ${riskyExercises.join('، ')}`, impact: 'التمارين دي بترفع الضغط الداخلي للأربية؛ استخدم زرار «⇄ بديل آمن» أو راقب تنفسك كويس.' });
+    }
+    if (weeklyRate !== null && weeklyRate > 1.2) {
+      score -= 10;
+      issues.push({ title: `نزول الميزان سريع زيادة (${weeklyRate.toFixed(2)} كجم/أسبوع)`, impact: 'أسرع من 1.2 كجم/أسبوع ممكن يسحب من الكتلة العضلية ويوقع طاقتك في الجيم — كلم الكوتش يزودلك الأكل شوية.' });
+    } else if (weeklyRate !== null && weeklyRate >= 0.4) {
+      wins.push(`معدل النزول الأسبوعي (${weeklyRate.toFixed(2)} كجم/أسبوع) مثالي لحرق الدهون الصافي.`);
+    }
+    if (tObj.waterL < 3) {
+      issues.push({ title: `المياه لسه قليلة النهاردة (${tObj.waterL.toFixed(1)} لتر)`, impact: 'قلة المياه بتقلل الأداء مع الكرياتين وممكن تسبب إمساك يضغط على البطن.' });
+    } else {
+      wins.push(`شرب المياه ممتاز (${tObj.waterL.toFixed(1)} لتر).`);
+    }
+    if (readyUp.length) {
+      wins.push(`جاهز تزوّد الوزن المرة الجاية في: ${readyUp.join('، ')}.`);
+    }
+
+    score = Math.max(40, Math.min(100, score));
+    return { score, day, doneSets, totalSets, prs, issues, wins, weeklyRate };
+  }
+
+  function renderEval() {
+    const p = DATA.profile;
+    const ibList = state.inbodyEntries && state.inbodyEntries.length ? state.inbodyEntries : DATA.inbody.history;
+    const latestIB = ibList[ibList.length - 1];
+    const sortedW = [...state.weighIns].sort((a, b) => a.date.localeCompare(b.date));
+    const latestW = sortedW.length ? sortedW[sortedW.length - 1].weight : latestIB.weight;
+    const ev = evaluateSessionAndStatus();
+
+    document.getElementById('tab-eval').innerHTML = `
+      <div class="card">
+        <div style="display:flex;align-items:center;gap:14px;">
+          <div class="eval-score-ring">${ev.score}%</div>
+          <div>
+            <div class="card-title" style="margin-bottom:3px;">🩺 تقييم الجلسة وحالتك الآن</div>
+            <div class="card-sub">تقييم ذكي مبني على أوزانك، عداتك، نزول وزنك، والمياه. (ملاحظة: اضغط «📋 تقريري» فوق لو حابب تبعتهولي هنا في الشات!).</div>
+          </div>
+        </div>
+        <div style="margin-top:12px;">
+          ${ev.wins.map((w) => `<div class="callout green">✅ ${esc(w)}</div>`).join('')}
+          ${ev.issues.length === 0
+            ? '<div class="callout sky">🔥 مفيش أي أخطاء مرصودة في جلستك أو وزنك — كمل على نفس الانضباط!</div>'
+            : ev.issues.map((iss) => `
+                <div class="callout red">
+                  <strong>⚠ ${esc(iss.title)}</strong><br/>
+                  <span style="opacity:.92;">التأثير على التطور: ${esc(iss.impact)}</span>
+                </div>
+              `).join('')
+          }
+        </div>
+      </div>
+
       <div class="kpi-grid cols-4">
         <div class="kpi">
-          <div class="kpi-label">آخر وزن مسجل</div>
+          <div class="kpi-label">الوزن الحالي</div>
           <div class="kpi-val">${latestW} <span style="font-size:12px;color:var(--text-muted)">كجم</span></div>
-          <div class="kpi-delta c-emerald">نزل من 119.3 كجم!</div>
+          <div class="kpi-delta c-emerald">من 119.3 كجم</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">نسبة الدهون (PBF)</div>
-          <div class="kpi-val">${ib.summary.pbfTo}%</div>
-          <div class="kpi-delta c-emerald">-8.6% من سبتمبر</div>
+          <div class="kpi-label">الدهون (InBody)</div>
+          <div class="kpi-val">${latestIB.pbf}%</div>
+          <div class="kpi-delta c-emerald">هدفك 12–15%</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">العضلات (SMM)</div>
-          <div class="kpi-val">${ib.summary.smmTo} <span style="font-size:12px;color:var(--text-muted)">كجم</span></div>
-          <div class="kpi-delta c-sky">زاوية الطور 6.9° ↑</div>
+          <div class="kpi-val">${latestIB.smm} <span style="font-size:12px;color:var(--text-muted)">كجم</span></div>
+          <div class="kpi-delta c-sky">زاوية الطور ${latestIB.phase || 6.9}°</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">الهدف الواقعي</div>
           <div class="kpi-val">80–84</div>
-          <div class="kpi-delta c-amber">InBody: 82.2 كجم</div>
+          <div class="kpi-delta c-amber">FFM = ${p.ffmKg} كجم</div>
         </div>
-      </div>
-
-      <div class="callout amber">
-        <strong>تنبيه هدف الميزان (مهم جداً):</strong> الكتلة الخالية من الدهون عندك (FFM) لوحدها = <strong>${p.ffmKg} كجم</strong> (عضلات + عظام + أعضاء + مياه). لذلك وزن 70 كجم غير واقعي إلا بخسارة ضخمة للعضلات؛ هدفك الرياضي الصح هو <strong>80–84 كجم</strong> (نسبة دهون ~12–15%).
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <span>📈 منحنى الوزن (سبتمبر ← الآن)</span>
-          <span class="badge emerald">BMR: 1880 | حرق: ~2799</span>
-        </div>
+        <div class="card-title"><span>📈 منحنى الوزن الصباحي</span></div>
         <div class="chart-wrap">${buildWeightSvg()}</div>
-        ${rateMsg}
         <div class="weight-form" style="margin-top:10px;">
           <input class="text-input" id="wiDate" type="date" value="${todayStr()}" />
           <input class="text-input" id="wiWeight" type="number" step="0.1" inputmode="decimal" placeholder="الوزن صباحاً (كجم)" />
@@ -438,7 +541,35 @@
       </div>
 
       <div class="card">
-        <div class="card-title">🗓️ دورة الـ 7 أيام (اضغط لفتح اليوم)</div>
+        <div class="card-title">
+          <span>🧬 سجل الـ InBody (+ إضافة فحص جديد)</span>
+          <span class="badge sky">كل 6–8 أسابيع</span>
+        </div>
+        <div class="inbody-grid">
+          <input class="text-input" id="ibDate" type="date" value="${todayStr()}" />
+          <input class="text-input" id="ibWeight" type="number" step="0.1" inputmode="decimal" placeholder="الوزن (كجم)" />
+          <input class="text-input" id="ibPbf" type="number" step="0.1" inputmode="decimal" placeholder="نسبة الدهون %" />
+          <input class="text-input" id="ibSmm" type="number" step="0.1" inputmode="decimal" placeholder="العضلات SMM (كجم)" />
+          <input class="text-input" id="ibVis" type="number" step="1" inputmode="numeric" placeholder="الدهون الحشوية" />
+          <input class="text-input" id="ibPhase" type="number" step="0.1" inputmode="decimal" placeholder="Phase Angle (مثلاً 7.0)" />
+        </div>
+        <button class="btn sky" id="addInbodyBtn" style="width:100%;margin-top:9px;">➕ حفظ فحص InBody جديد</button>
+
+        <div style="margin-top:12px;">
+          ${ibList.slice().reverse().map((x) => `
+            <div class="hist-item">
+              <div class="hist-head">
+                <span>${esc(x.label || x.date)}</span>
+                <span class="c-emerald">${x.weight} كجم • دهون ${x.pbf}%</span>
+              </div>
+              <div class="hist-body">عضلات: ${x.smm} كجم • دهون حشوية: ${x.visceral ?? '-'} • Phase Angle: ${x.phase ?? '-'}°</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🗓️ دورة الـ 7 أيام (اضغط لفتح التمرين)</div>
         <div class="cycle-strip">
           ${p.cycleDays.map((c) => `
             <div class="cycle-pill ${c.type}" ${c.type === 'train' ? `data-jump-day="${c.code}"` : ''}>
@@ -448,22 +579,6 @@
           `).join('')}
         </div>
       </div>
-
-      <div class="card">
-        <div class="card-title">⚖️ التوازن العضلي (Segmental Lean)</div>
-        ${ib.segmental.map((s) => `
-          <div class="bar-row">
-            <div class="bar-head">
-              <span><strong>${esc(s.part)}</strong> — ${s.kg} كجم</span>
-              <span class="${s.pct >= 105 ? 'c-emerald' : 'c-amber'}" style="font-weight:800;">${s.pct}%</span>
-            </div>
-            <div class="bar-track">
-              <div class="bar-fill ${s.pct < 105 ? 'amber' : ''}" style="width:${Math.min(100, (s.pct / 120) * 100)}%;"></div>
-            </div>
-          </div>
-        `).join('')}
-        <div class="card-sub">الدهون الحشوية (Visceral Fat): <strong class="c-rose">${p.visceralFat}</strong> — هدفنا ننزلها تحت 10 بالعجز المعتدل والمشي والنوم.</div>
-      </div>
     `;
   }
 
@@ -472,29 +587,41 @@
     const tObj = getTodayObj();
     const checks = [
       { id: 'protein', title: 'بروتين اليوم ≥ 135–155 جم', sub: 'صدور دجاج / جبنة قريش / تونة / زبادي يوناني' },
-      { id: 'cooked', title: 'وزن الرز/المكرونة بعد الطبخ + الزيت بالميزان', sub: 'صفر سعرات مخفية' },
+      { id: 'cooked', title: 'وزن الرز/المكرونة مطبوخ + الزيت بالميزان', sub: 'صفر سعرات مخفية' },
       { id: 'creatine', title: 'Creatine (4–5 جم)', sub: 'مع وجبة 9 م بعد التمرين' },
       { id: 'omega', title: 'Omega-3 (حباية)', sub: 'وسط وجبة فيها دهون (3 م)' },
-      { id: 'zinc', title: 'C-Zinc (حباية)', sub: 'بعد الأكل مباشرة — مش على معدة فاضية!' },
-      { id: 'cardio', title: 'كارديو آمن للركبة (30 دقيقة)', sub: 'إنكلاين 2–3 وسرعة 5.0–5.5 أو عجلة ثابتة' },
+      { id: 'zinc', title: 'C-Zinc (حباية)', sub: 'بعد الأكل مباشرة — مش صايم' },
+      { id: 'cardio', title: 'كارديو آمن للركبة (30 دقيقة)', sub: 'إنكلاين 2–3 وسرعة 5.0–5.5 أو عجلة' },
       { id: 'sleep', title: 'نوم 7 ساعات (12 ص – 7 ص)', sub: 'هدّي المياه من 11 م' }
     ];
 
     document.getElementById('tab-diet').innerHTML = `
       <div class="card">
         <div class="card-title">
-          <span>💧 عدّاد المياه اليومي (${todayStr()})</span>
+          <span>💧 عدّاد المياه (${todayStr()})</span>
           <span class="badge sky">الهدف: 4 لتر+</span>
         </div>
         <div class="water-box">
           <button class="water-btn" id="waterMinusBtn">−</button>
           <div style="text-align:center;">
             <div class="water-val">${Number(tObj.waterL).toFixed(1)} لتر</div>
-            <div style="font-size:11px;color:var(--text-muted);">مهم جداً للكرياتين و Chromax Cut ومنع الإمساك عشان الفتق</div>
+            <div style="font-size:11px;color:var(--text-muted);">مهم للكرياتين و Chromax Cut ومنع الإمساك</div>
           </div>
           <button class="water-btn" id="waterPlusBtn">+</button>
         </div>
         <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, (tObj.waterL / 4) * 100)}%;background:linear-gradient(90deg,#0284c7,#38bdf8);"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>🍽️ ${esc(DATA.coachDiet.title)}</span></div>
+        <div class="callout green">${esc(DATA.coachDiet.breadNote)}</div>
+        ${DATA.coachDiet.meals.map((m) => `
+          <div class="hist-item">
+            <div class="hist-head"><span class="c-emerald">${esc(m.name)}</span></div>
+            <div class="hist-body">${m.items.map((i) => `• ${esc(i)}`).join('<br/>')}</div>
+          </div>
+        `).join('')}
+        ${DATA.coachDiet.goldenRules.map((r) => `<div class="callout amber">💡 ${esc(r)}</div>`).join('')}
       </div>
 
       <div class="card">
@@ -514,10 +641,7 @@
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <span>🏃 الكارديو والسبيد رن (آمن للركبة والفتق)</span>
-          <span class="badge emerald">حرق أعلى بنفس الوقت</span>
-        </div>
+        <div class="card-title"><span>🏃 الكارديو والسبيد رن (آمن للركبة)</span></div>
         <div class="callout red"><strong>⚠ تحذير الركبة:</strong> ${esc(DATA.cardio.kneeWarning)}</div>
         ${DATA.cardio.options.map((o) => `
           <div class="hist-item">
@@ -526,40 +650,21 @@
             <div class="hist-body">${esc(o.note)}</div>
           </div>
         `).join('')}
-        <div class="card-sub" style="margin-top:8px;"><strong>ملخص مشيك الحالي:</strong> ${DATA.cardio.currentSteps.map((s) => `${s.label} (${s.value})`).join(' • ')}</div>
       </div>
 
       <div class="card">
-        <div class="card-title">🕒 جدول يومك والصيام المتقطع (3 م ← 10:30 م)</div>
+        <div class="card-title">🕒 الصيام المتقطع (3 م ← 10:30 م) والمكملات</div>
         ${DATA.schedule.map((s) => `
           <div class="tl-item">
             <div class="tl-time">${esc(s.time)}</div>
-            <div>
-              <div class="tl-title">${esc(s.title)}</div>
-              <div class="tl-desc">${esc(s.desc)}</div>
-            </div>
-          </div>
-        `).join('')}
-      </div>
-
-      <div class="card">
-        <div class="card-title">💊 المكملات والأدوات</div>
-        ${DATA.supplements.map((s) => `
-          <div class="simple-row">
-            <div>
-              <div style="font-weight:800;">${esc(s.name)} <span style="color:var(--text-muted);font-weight:600;">(${esc(s.dose)})</span></div>
-              <div style="font-size:11.5px;color:var(--text-muted);">${esc(s.when)}</div>
-            </div>
-            <span class="badge ${s.status === 'keep' ? 'emerald' : 'amber'}">${esc(s.label)}</span>
+            <div><div class="tl-title">${esc(s.title)}</div><div class="tl-desc">${esc(s.desc)}</div></div>
           </div>
         `).join('')}
         <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px;">
-          ${DATA.gear.map((g) => `
+          ${DATA.supplements.map((s) => `
             <div class="simple-row">
-              <div>
-                <div style="font-weight:800;">${g.status === 'yes' ? '✅' : '❌'} ${esc(g.name)}</div>
-                <div style="font-size:11.5px;color:var(--text-muted);">${esc(g.desc)}</div>
-              </div>
+              <div><strong>${esc(s.name)}</strong> (${esc(s.dose)})<div style="font-size:11.5px;color:var(--text-muted);">${esc(s.when)}</div></div>
+              <span class="badge ${s.status === 'keep' ? 'emerald' : 'amber'}">${esc(s.label)}</span>
             </div>
           `).join('')}
         </div>
@@ -567,39 +672,34 @@
     `;
   }
 
-  // ===== Render Hernia Safety Tab =====
+  // ===== Render Core Safety Tab =====
   function renderSafety() {
-    const h = DATA.herniaSafety;
+    const h = DATA.coreSafety;
     document.getElementById('tab-safety').innerHTML = `
       <div class="callout red">
-        <strong>تنبيه طبي مهم:</strong> التوصيات التالية احترازية عامة وليست تشخيصاً طبياً. وجود فتق منذ عدة سنوات مع ألم وحرقان متقطع بالأربية يستدعي استشارة جراح عام.
+        <strong>تنبيه طبي:</strong> التوصيات دي احترازية عامة لحماية جدار البطن ومنطقة الأربية ومش بديل عن كشف الجراح العام.
       </div>
-
       <div class="card">
         <div class="card-title">🚫 تمارين عالية الضغط على البطن والأربية</div>
         ${h.avoid.map((a) => `<div class="simple-row"><span class="c-rose">⚠ ${esc(a)}</span></div>`).join('')}
       </div>
-
       <div class="card">
         <div class="card-title">🛡️ قواعد الأمان اليومية في الجيم</div>
         ${h.rules.map((r) => `<div class="simple-row"><span>✅ ${esc(r)}</span></div>`).join('')}
       </div>
-
       <div class="card" style="border-color:var(--rose-border);">
-        <div class="card-title c-rose">🚨 علامات طوارئ (توجّه فوراً للطوارئ)</div>
+        <div class="card-title c-rose">🚨 علامات طوارئ</div>
         <div style="font-size:13px;line-height:1.65;">${esc(h.emergency)}</div>
       </div>
-
       <div class="card">
-        <div class="card-title">🩺 أسئلة جاهزة لزيارة الجراح العام</div>
+        <div class="card-title">🩺 أسئلة جاهزة للدكتور</div>
         ${h.doctorQuestions.map((q, i) => `<div class="simple-row"><span>${i + 1}. ${esc(q)}</span></div>`).join('')}
       </div>
-
       <div class="card">
-        <div class="card-title">⚖️ RIR وكسر الوزن ببساطة</div>
+        <div class="card-title">⚖️ قاعدة كسر الوزن والـ RIR</div>
         <div class="callout green">1. اقف قبل الفشل بعدّة أو اتنين (1–2 RIR) لما السرعة تبطأ لوحدها من غير ما تكتم نفسك.</div>
-        <div class="callout amber">2. جوه الرينج (مثلاً 8 من 8–10): ممتاز، ثبّت الوزن وزود عدة المرة الجاية. تحت الرينج (5–6): الوزن تقيل، نزّله خطوة.</div>
-        <div class="callout sky">3. جبت سقف العدات في كل المجموعات بأداء نظيف؟ ارفع الوزن أو البلاطة التمرين الجاي!</div>
+        <div class="callout amber">2. جوه الرينج (مثلاً 8 من 8–10): ممتاز، ثبّت الوزن وزوّد عدة الأسبوع الجاي. تحت الرينج: الوزن تقيل، نزّله خطوة.</div>
+        <div class="callout sky">3. جبت سقف العدات في كل المجموعات بأداء نظيف؟ زوّد الوزن أو البلاطة المرة الجاية!</div>
       </div>
     `;
   }
@@ -608,7 +708,8 @@
   function renderHistory() {
     document.getElementById('tab-history').innerHTML = `
       <div class="card">
-        <div class="card-title">📤 التصدير والنسخ الاحتياطي الأوفلاين</div>
+        <div class="card-title">📤 التصدير والمشاركة مع المدرب</div>
+        <div class="callout sky"><strong>هل كل تحديث بيتبعتلي أوتوماتيك؟</strong> لا، التطبيق أوفلاين 100% على موبايلك لخصوصيتك — بس ضغطة واحدة على <strong>«📋 نسخ تقريري»</strong> بتجهزلك كل أوزانك وتقييمك وتبعتها في الشات في ثانية!</div>
         <div class="btn-row">
           <button class="btn emerald" id="copyReportBtn2">📋 نسخ تقريري للكوتش</button>
           <button class="btn sky" id="exportCsvBtn">📥 تصدير Excel (CSV)</button>
@@ -617,15 +718,12 @@
           <button class="btn" id="exportJsonBtn">💾 نسخ احتياطي (JSON)</button>
           <button class="btn" id="importJsonBtn">📂 استعادة نسخة</button>
         </div>
-        <div class="card-sub" style="margin-top:8px;">جميع أوزانك وفيديوهات جيمك محفوظة محلياً داخل جهازك 100% أوفلاين ولا تُرفع لأي سيرفر.</div>
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <span>🗂️ سجل الجلسات المحفوظة (${state.history.length})</span>
-        </div>
+        <div class="card-title"><span>🗂️ سجل الجلسات (${state.history.length})</span></div>
         ${state.history.length === 0
-          ? '<div class="card-sub">لا توجد جلسات محفوظة بعد — خلّص تمرينك واضغط «حفظ الجلسة في السجل».</div>'
+          ? '<div class="card-sub">لا توجد جلسات محفوظة بعد — خلّص تمرينك واضغط «🏁 إنهاء وحفظ الجلسة».</div>'
           : state.history.slice().reverse().map((h) => `
               <div class="hist-item">
                 <div class="hist-head">
@@ -643,25 +741,24 @@
     `;
   }
 
-  // ===== Build Report for Coach/AI =====
+  // ===== Coach Report & Exports =====
   function buildCoachReport() {
-    const prog = DATA.programs[state.program] || DATA.programs.vol2;
-    const day = prog.days.find((d) => d.id === state.dayId) || prog.days[0];
+    const ev = evaluateSessionAndStatus();
     const sortedW = [...state.weighIns].sort((a, b) => a.date.localeCompare(b.date));
     const latestW = sortedW.length ? `${sortedW[sortedW.length - 1].weight} كجم (${sortedW[sortedW.length - 1].date})` : '-';
     const tObj = getTodayObj();
 
     let lines = [
-      `📊 تقريري التدريبي — ${prog.title} | ${day.name} (${todayStr()})`,
-      `⚖️ آخر وزن صباحي: ${latestW}`,
-      `💧 المياه اليوم: ${Number(tObj.waterL).toFixed(1)} لتر`,
+      `📊 تقريري — ${DATA.programs[state.program].title} | ${ev.day.name} (${todayStr()})`,
+      `🏆 تقييم الجلسة: ${ev.score}% | المجموعات: ${ev.doneSets}/${ev.totalSets} | PRs: ${ev.prs}`,
+      `⚖️ آخر وزن صباحي: ${latestW} | 💧 المياه: ${Number(tObj.waterL).toFixed(1)} لتر`,
       `---`,
-      `الأوزان والتكرارات:`
+      `الأوزان والعدات:`
     ];
-    day.exercises.forEach((ex) => {
+    ev.day.exercises.forEach((ex) => {
       const rows = ensureExerciseLogs(ex);
-      const summary = rows.map((r) => `${r.w || '-'}×${r.r || '-'}${r.done ? '✓' : ''}`).join(' | ');
-      lines.push(`- ${ex.name} (${ex.repText}): ${summary}`);
+      const nm = state.swapped[ex.id] && ex.swap ? `${ex.swap.name} (بديل)` : ex.name;
+      lines.push(`- ${nm}: ${rows.map((r) => `${r.w || '-'}×${r.r || '-'}${r.done ? '✓' : ''}`).join(' | ')}`);
     });
     if (state.sessionNote) lines.push(`\nملاحظتي: ${state.sessionNote}`);
     return lines.join('\n');
@@ -685,28 +782,26 @@
 
   function exportCsv() {
     let csv = '\uFEFFDate,Program,Day,Exercise,Set,Weight,Reps,Note\n';
-    state.history.forEach((h) => {
+    const src = state.history.length ? state.history : [{
+      date: todayStr(),
+      program: DATA.programs[state.program].title,
+      dayName: DATA.programs[state.program].days.find((d) => d.id === state.dayId).name,
+      note: state.sessionNote || '',
+      exercises: DATA.programs[state.program].days.find((d) => d.id === state.dayId).exercises.map((e) => ({ name: e.name, sets: ensureExerciseLogs(e) }))
+    }];
+    src.forEach((h) => {
       h.exercises.forEach((e) => {
         e.sets.forEach((s, idx) => {
           csv += `"${h.date}","${h.program}","${h.dayName}","${e.name}",${idx + 1},"${s.w || ''}","${s.r || ''}","${(h.note || '').replace(/"/g, '""')}"\n`;
         });
       });
     });
-    if (state.history.length === 0) {
-      const prog = DATA.programs[state.program];
-      const day = prog.days.find((d) => d.id === state.dayId);
-      day.exercises.forEach((e) => {
-        ensureExerciseLogs(e).forEach((s, idx) => {
-          csv += `"${todayStr()}","${prog.title}","${day.name}","${e.name}",${idx + 1},"${s.w || ''}","${s.r || ''}","${(state.sessionNote || '').replace(/"/g, '""')}"\n`;
-        });
-      });
-    }
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = `PPL_Log_${todayStr()}.csv`;
     a.click();
-    toast('تم تصدير ملف CSV بنجاح 📥');
+    toast('تم تصدير Excel (CSV) 📥');
   }
 
   function exportJson() {
@@ -723,14 +818,14 @@
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
     if (tab === 'workout') renderWorkout();
-    if (tab === 'overview') renderOverview();
+    if (tab === 'eval') renderEval();
     if (tab === 'diet') renderDiet();
     if (tab === 'safety') renderSafety();
     if (tab === 'history') renderHistory();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  // ===== Event Delegation =====
+  // ===== Events =====
   document.addEventListener('click', async (e) => {
     const navBtn = e.target.closest('.nav-btn');
     if (navBtn) return switchTab(navBtn.dataset.tab);
@@ -756,8 +851,17 @@
       return switchTab('workout');
     }
 
+    const swapBtn = e.target.closest('[data-swap]');
+    if (swapBtn) {
+      const id = swapBtn.dataset.swap;
+      state.swapped[id] = !state.swapped[id];
+      saveState();
+      return renderWorkout();
+    }
+
     const chkBtn = e.target.closest('.set-check');
     if (chkBtn) {
+      ensureWorkoutClock();
       const exId = chkBtn.dataset.checkEx;
       const sIdx = Number(chkBtn.dataset.checkSet);
       const rest = Number(chkBtn.dataset.rest) || 120;
@@ -782,17 +886,36 @@
     if (delMediaBtn) {
       await deleteMediaBlob(delMediaBtn.dataset.delMedia);
       toast('تم حذف الوسائط');
-      renderWorkout();
-      return;
+      return renderWorkout();
     }
 
     if (e.target.closest('#saveSessionBtn')) {
       const prog = DATA.programs[state.program];
       const day = prog.days.find((d) => d.id === state.dayId);
-      const exercisesSnap = day.exercises.map((ex) => ({
-        name: ex.name,
-        sets: ensureExerciseLogs(ex).map((s) => ({ ...s }))
-      }));
+      let totalVol = 0;
+      let prsCount = 0;
+
+      const exercisesSnap = day.exercises.map((ex) => {
+        const rows = ensureExerciseLogs(ex);
+        if (checkPR(ex, rows)) prsCount++;
+        // Update prevLogs & bestPRs
+        state.prevLogs[ex.id] = rows.map((s) => ({ w: s.w, r: s.r }));
+        rows.forEach((s) => {
+          const w = parseFloat(s.w), r = parseInt(s.r, 10);
+          if (!Number.isNaN(w) && !Number.isNaN(r) && w > 0 && r > 0) {
+            if (s.done) totalVol += w * r;
+            const prev = state.bestPRs[ex.id];
+            if (!prev || w > prev.w || (w === prev.w && r > prev.r)) {
+              state.bestPRs[ex.id] = { w, r, date: todayStr() };
+            }
+          }
+        });
+        return {
+          name: state.swapped[ex.id] && ex.swap ? ex.swap.name : ex.name,
+          sets: rows.map((s) => ({ ...s }))
+        };
+      });
+
       const totalSetsDone = exercisesSnap.reduce((acc, ex) => acc + ex.sets.filter((s) => s.done).length, 0);
       state.history.push({
         id: Date.now(),
@@ -805,9 +928,25 @@
         exercises: exercisesSnap
       });
       saveState();
-      toast(`تم حفظ جلسة ${day.name} في السجل ✅`);
+
+      const durationText = document.getElementById('workoutClock')?.textContent || '';
+      document.getElementById('postWorkoutSummary').innerHTML = `
+        <div class="card" style="border-color:var(--emerald-border);background:linear-gradient(180deg, rgba(16,185,129,0.10), var(--surface));">
+          <div class="card-title"><span>🎉 ملخص الحصة — ${esc(day.name)}</span><span class="badge emerald">تم الحفظ</span></div>
+          <div class="kpi-grid">
+            <div class="kpi"><div class="kpi-label">المجموعات</div><div class="kpi-val c-emerald">${totalSetsDone}</div></div>
+            <div class="kpi"><div class="kpi-label">أرقام قياسية (PR)</div><div class="kpi-val c-amber">${prsCount} 🏆</div></div>
+            <div class="kpi"><div class="kpi-label">إجمالي الوزن المرفوع</div><div class="kpi-val">${Math.round(totalVol)} كجم</div></div>
+            <div class="kpi"><div class="kpi-label">الوقت</div><div class="kpi-val" style="font-size:17px;">${esc(durationText)}</div></div>
+          </div>
+          <button class="btn emerald" id="copyReportBtn3" style="width:100%;">📋 نسخ التقرير وإرساله للمدرب</button>
+        </div>
+      `;
+      toast(`عاش! تم حفظ جلسة ${day.name} ✅`);
       return;
     }
+
+    if (e.target.closest('#copyReportBtn3')) return copyReport();
 
     if (e.target.closest('#resetChecksBtn')) {
       const prog = DATA.programs[state.program];
@@ -817,7 +956,7 @@
       });
       saveState();
       renderWorkout();
-      toast('تم مسح علامات الصح لبدء جلسة جديدة');
+      toast('تم تصفير علامات الصح');
       return;
     }
 
@@ -844,8 +983,35 @@
       if (idx >= 0) state.weighIns[idx].weight = w;
       else state.weighIns.push({ date: d, weight: w });
       saveState();
-      renderOverview();
+      renderEval();
       toast('تم تسجيل الوزن الصباحي ✅');
+      return;
+    }
+
+    if (e.target.closest('#addInbodyBtn')) {
+      const date = document.getElementById('ibDate').value || todayStr();
+      const weight = parseFloat(document.getElementById('ibWeight').value);
+      const pbf = parseFloat(document.getElementById('ibPbf').value);
+      const smm = parseFloat(document.getElementById('ibSmm').value);
+      const visceral = parseInt(document.getElementById('ibVis').value, 10);
+      const phase = parseFloat(document.getElementById('ibPhase').value);
+      if (!weight || !pbf || !smm) return toast('ادخل الوزن ونسبة الدهون والعضلات على الأقل');
+      if (!state.inbodyEntries) state.inbodyEntries = [...DATA.inbody.history];
+      state.inbodyEntries.push({
+        date,
+        label: date,
+        weight,
+        pbf,
+        smm,
+        visceral: Number.isNaN(visceral) ? null : visceral,
+        phase: Number.isNaN(phase) ? null : phase
+      });
+      const wiIdx = state.weighIns.findIndex((x) => x.date === date);
+      if (wiIdx >= 0) state.weighIns[wiIdx].weight = weight;
+      else state.weighIns.push({ date, weight });
+      saveState();
+      renderEval();
+      toast('تمت إضافة فحص InBody الجديد ✅');
       return;
     }
 
@@ -865,8 +1031,7 @@
     const dc = e.target.closest('[data-daily-check]');
     if (dc) {
       const t = getTodayObj();
-      const key = dc.dataset.dailyCheck;
-      t.checks[key] = !t.checks[key];
+      t.checks[dc.dataset.dailyCheck] = !t.checks[dc.dataset.dailyCheck];
       saveState();
       return renderDiet();
     }
@@ -882,15 +1047,13 @@
   document.addEventListener('input', (e) => {
     const inp = e.target.closest('.set-input');
     if (inp) {
-      const exId = inp.dataset.ex;
-      const sIdx = Number(inp.dataset.set);
-      const field = inp.dataset.field;
+      ensureWorkoutClock();
       const prog = DATA.programs[state.program];
       const day = prog.days.find((d) => d.id === state.dayId);
-      const ex = day.exercises.find((x) => x.id === exId);
+      const ex = day.exercises.find((x) => x.id === inp.dataset.ex);
       if (!ex) return;
       const rows = ensureExerciseLogs(ex);
-      rows[sIdx][field] = inp.value;
+      rows[Number(inp.dataset.set)][inp.dataset.field] = inp.value;
       saveState();
       const verdict = getVerdict(ex, rows);
       const vEl = document.getElementById(`verdict-${ex.id}`);
@@ -919,10 +1082,8 @@
     if (ok) {
       if (mediaUrls[pendingMediaExId]) URL.revokeObjectURL(mediaUrls[pendingMediaExId].url);
       mediaUrls[pendingMediaExId] = { url: URL.createObjectURL(file), type: file.type };
-      toast('تم حفظ فيديو/صورة جيمك أوفلاين! 📷');
+      toast('تم حفظ صورة/فيديو جيمك أوفلاين! 📷');
       renderWorkout();
-    } else {
-      toast('المتصفح لم يسمح بحفظ الملف أوفلاين');
     }
     e.target.value = '';
   });
@@ -949,7 +1110,6 @@
     e.target.value = '';
   });
 
-  // PWA Install & Service Worker
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
@@ -961,7 +1121,6 @@
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  // Init
   (async () => {
     await loadAllMedia();
     renderWorkout();
