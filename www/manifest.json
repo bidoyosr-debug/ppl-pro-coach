@@ -1,0 +1,20 @@
+{
+  "name": "PPL PRO Coach — خطة التحول",
+  "short_name": "PPL Coach",
+  "description": "مدربك الشخصي أوفلاين لبرنامج PPL VOL.2 مع تتبع الأوزان، مؤقت الراحة، InBody، الكارديو الآمن للركبة، واحتياطات الفتق.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "dir": "rtl",
+  "lang": "ar",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

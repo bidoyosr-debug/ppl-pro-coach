@@ -1,0 +1,11 @@
+{
+  "appId": "com.pplpro.coach",
+  "appName": "PPL PRO Coach",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#09090b"
+  }
+}
