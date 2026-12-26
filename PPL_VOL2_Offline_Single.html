@@ -1015,6 +1015,70 @@ textarea.text-input {
   margin-top: 8px;
 }
 
+/* v3 Additions: Modal, Quick Actions, Plate Chips */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(6px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 80;
+}
+
+.modal-backdrop.open { display: flex; }
+
+.modal-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+}
+
+.plates-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.plate-chip {
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 800;
+  background: var(--emerald-bg);
+  border: 1px solid var(--emerald-border);
+  color: var(--emerald);
+}
+
+.mini-action-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.mini-btn {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 8px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mini-btn:hover { color: var(--text); }
+.mini-btn.warm { color: var(--amber); border-color: var(--amber-border); background: var(--amber-bg); }
+
 </style>
 </head>
 <body>
@@ -1031,6 +1095,7 @@ textarea.text-input {
         </div>
       </div>
       <div class="header-actions">
+        <button class="icon-btn" id="openCalcBtn" title="حاسبة التارات">🧮 تارات</button>
         <button class="icon-btn primary" id="copyReportBtn">📋 تقريري</button>
         <button class="icon-btn" id="installBtn" style="display:none;">📲 تثبيت</button>
       </div>
@@ -1119,6 +1184,20 @@ textarea.text-input {
 
   <input type="file" id="mediaUploadInput" class="file-input-hidden" accept="image/*,video/*" />
   <input type="file" id="jsonImportInput" class="file-input-hidden" accept=".json,application/json" />
+  <div class="modal-backdrop" id="plateModal">
+    <div class="modal-card">
+      <div class="card-title">
+        <span>🧮 حاسبة التارات (Hammer / بار)</span>
+        <button class="r-btn stop" id="closeCalcBtn">✕</button>
+      </div>
+      <div class="seg-bar" id="calcModeToggle" style="margin-bottom:10px;">
+        <button class="seg-btn active" data-cmode="hammer">جهاز تارات (لكل جنب)</button>
+        <button class="seg-btn" data-cmode="bar">بار 20 كجم (إجمالي)</button>
+      </div>
+      <input class="text-input" id="calcWeightInput" type="number" step="2.5" inputmode="decimal" placeholder="اكتب الوزن المطلوب بالكيلو (مثلاً 45 أو 60)" value="40" />
+      <div id="calcResult" style="margin-top:10px;"></div>
+    </div>
+  </div>
   <div class="toast" id="toast"></div>
 
   <script>
@@ -2195,6 +2274,8 @@ window.APP_DATA = {
   let workoutStartMs = null;
   let workoutClockTimer = null;
   let deferredInstallPrompt = null;
+  let calcMode = 'hammer';
+  let openWarmups = {};
 
   function loadState() {
     try {
@@ -2415,6 +2496,52 @@ window.APP_DATA = {
     return { cls: 'hold', text: `↗ ممتاز! ثبّت الوزن وحاول تزوّد عدة زيادة الجلسة الجاية (المدى: ${ex.repText}).` };
   }
 
+  function buildWarmupHtml(ex, rows) {
+    const firstW = parseFloat(rows[0]?.w) || parseFloat((ex.lastWeight || '').replace(/[^\d.]/g, '')) || 0;
+    if (!firstW) {
+      return `<div class="callout amber">🔥 اكتب وزن الشغل فوق الأول عشان أحسبلك مجموعات التسخين (50% × 8 ثم 75% × 4).</div>`;
+    }
+    const w1 = Math.max(2.5, Math.round((firstW * 0.5) / 2.5) * 2.5);
+    const w2 = Math.max(2.5, Math.round((firstW * 0.75) / 2.5) * 2.5);
+    return `<div class="callout amber"><strong>🔥 تسخين سريع (بدون إجهاد):</strong> 1) ${w1} × 8 عدات خفيفة ← راحة 60ث ← 2) ${w2} × 4 عدات سريعة ← راحة 90ث وابدأ شغل!</div>`;
+  }
+
+  function renderPlateCalc() {
+    const target = parseFloat(document.getElementById('calcWeightInput')?.value) || 0;
+    const out = document.getElementById('calcResult');
+    if (!out) return;
+    document.querySelectorAll('#calcModeToggle .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.cmode === calcMode);
+    });
+    if (target <= 0) {
+      out.innerHTML = '<div class="card-sub">اكتب الوزن المطلوب بالكيلو.</div>';
+      return;
+    }
+    let perSide = calcMode === 'bar' ? (target - 20) / 2 : target;
+    if (calcMode === 'bar' && target < 20) {
+      out.innerHTML = '<div class="callout red">وزن البار لوحده 20 كجم!</div>';
+      return;
+    }
+    const plates = [25, 20, 15, 10, 5, 2.5, 1.25];
+    const chosen = [];
+    let rem = perSide;
+    plates.forEach((p) => {
+      while (rem >= p - 0.001) {
+        chosen.push(p);
+        rem -= p;
+      }
+    });
+    out.innerHTML = `
+      <div class="callout green">
+        <strong>${calcMode === 'bar' ? 'في كل جنب من البار:' : 'تارات الذراع الواحد:'}</strong> ${perSide.toFixed(2).replace(/\.00$/, '')} كجم
+        <div class="plates-row">
+          ${chosen.length ? chosen.map((p) => `<span class="plate-chip">${p} كجم</span>`).join('') : '<span class="card-sub">بار فاضي (20 كجم)</span>'}
+        </div>
+        ${rem > 0.1 ? `<div class="card-sub" style="margin-top:6px;">متبقي كسر بسيط: ${rem.toFixed(2)} كجم</div>` : ''}
+      </div>
+    `;
+  }
+
   // ===== Render Workout Tab (Clean Hevy-Style) =====
   function renderWorkout() {
     const prog = DATA.programs[state.program] || DATA.programs.vol2;
@@ -2439,9 +2566,12 @@ window.APP_DATA = {
         <span class="badge emerald">${esc(prog.title)}</span>
       </div>
       <div class="card-sub" style="margin-bottom:10px;">${esc(day.focus)} • ${esc(day.estMin)}</div>
-      <div class="bar-row" style="margin-bottom:0;">
+      <div class="bar-row" style="margin-bottom:8px;">
         <div class="bar-head"><span>تقدم الجلسة</span><strong class="c-emerald">${doneSets} / ${totalSets} مجموعة (${pct}%)</strong></div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="mini-btn" id="quickFillPrevBtn">⚡ تعبئة أوزان المرة اللي فاتت</button>
       </div>
     `;
 
@@ -2517,6 +2647,15 @@ window.APP_DATA = {
           </div>
 
           <div class="verdict ${verdict.cls}" id="verdict-${ex.id}">${esc(verdict.text)}</div>
+
+          <div class="mini-action-row">
+            <div style="display:flex;gap:5px;">
+              <button class="mini-btn" data-add-set="${ex.id}">+ مجموعة</button>
+              ${rows.length > 1 ? `<button class="mini-btn" data-rem-set="${ex.id}">− مجموعة</button>` : ''}
+            </div>
+            <button class="mini-btn warm" data-warmup="${ex.id}">🔥 تسخين مقترح</button>
+          </div>
+          ${openWarmups[ex.id] ? buildWarmupHtml(ex, rows) : ''}
 
           <details class="form-details">
             <summary><span>📖 الشرح بالعامية + الأخطاء + فيديو/صورة جيمك</span><span>⌄</span></summary>
@@ -2817,6 +2956,16 @@ window.APP_DATA = {
             <div class="hist-body">${esc(o.note)}</div>
           </div>
         `).join('')}
+        <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:8px;">
+          <div class="card-title" style="margin-bottom:6px;"><span>🔥 حاسبة خطواتك وحرق الكارديو اليوم</span></div>
+          <div class="inbody-grid">
+            <input class="text-input" id="cWalkMin" type="number" inputmode="numeric" value="30" placeholder="دقائق المشاية" />
+            <input class="text-input" id="cSpeed" type="number" step="0.5" inputmode="decimal" value="5.0" placeholder="السرعة (مثلاً 5.0)" />
+            <input class="text-input" id="cIncline" type="number" step="1" inputmode="numeric" value="2" placeholder="الإنكلاين (0–3)" />
+            <input class="text-input" id="cBikeMin" type="number" inputmode="numeric" value="0" placeholder="دقائق العجلة الثابتة" />
+          </div>
+          <div id="cardioCalcOut" class="callout green" style="margin-top:8px;"></div>
+        </div>
       </div>
 
       <div class="card">
@@ -2873,7 +3022,20 @@ window.APP_DATA = {
 
   // ===== Render History & Export Tab =====
   function renderHistory() {
+    const prKeys = Object.keys(state.bestPRs || {});
     document.getElementById('tab-history').innerHTML = `
+      <div class="card">
+        <div class="card-title"><span>🏆 أرقامك القياسية (PR Hall of Fame)</span><span class="badge amber">${prKeys.length} تمرين</span></div>
+        ${prKeys.length === 0
+          ? '<div class="card-sub">أول ما تحفظ جلسة بالأوزان والعدات هتظهرلك أعلى أرقامك هنا تلقائي!</div>'
+          : prKeys.map((k) => {
+              const p = state.bestPRs[k];
+              const exName = Object.values(DATA.programs).flatMap((pr) => pr.days).flatMap((d) => d.exercises).find((e) => e.id === k)?.name || k;
+              return `<div class="simple-row"><span><strong>${esc(exName)}</strong></span><span class="pr-pill">🏆 ${p.w} × ${p.r} (${esc(p.date || '')})</span></div>`;
+            }).join('')
+        }
+      </div>
+
       <div class="card">
         <div class="card-title">📤 التصدير والمشاركة مع المدرب</div>
         <div class="callout sky"><strong>هل كل تحديث بيتبعتلي أوتوماتيك؟</strong> لا، التطبيق أوفلاين 100% على موبايلك لخصوصيتك — بس ضغطة واحدة على <strong>«📋 نسخ تقريري»</strong> بتجهزلك كل أوزانك وتقييمك وتبعتها في الشات في ثانية!</div>
@@ -2980,13 +3142,29 @@ window.APP_DATA = {
     toast('تم حفظ النسخة الاحتياطية 💾');
   }
 
+  function updateCardioCalc() {
+    const out = document.getElementById('cardioCalcOut');
+    if (!out) return;
+    const min = Math.max(0, parseFloat(document.getElementById('cWalkMin')?.value) || 0);
+    const spd = Math.max(0, parseFloat(document.getElementById('cSpeed')?.value) || 0);
+    const inc = Math.max(0, parseFloat(document.getElementById('cIncline')?.value) || 0);
+    const bike = Math.max(0, parseFloat(document.getElementById('cBikeMin')?.value) || 0);
+    const treadKm = (spd * min) / 60;
+    const treadSteps = Math.round(treadKm * 1350);
+    const treadKcal = Math.round(min * (3.5 + spd * 0.7 + inc * 0.85));
+    const bikeKcal = Math.round(bike * 7.5);
+    const baseSteps = 4600; // 2.1km outdoor walk + work/home movement
+    const totalSteps = baseSteps + treadSteps;
+    out.innerHTML = `إجمالي خطواتك اليوم: <strong>~${totalSteps.toLocaleString()} خطوة</strong> • حرق الكارديو: <strong>~${treadKcal + bikeKcal} سعرة</strong>${inc > 4 ? ' <span class="c-rose">(⚠ قلل الإنكلاين لـ 2–3 لحماية الركبة!)</span>' : ''}`;
+  }
+
   // ===== Tab Switching =====
   function switchTab(tab) {
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
     if (tab === 'workout') renderWorkout();
     if (tab === 'eval') renderEval();
-    if (tab === 'diet') renderDiet();
+    if (tab === 'diet') { renderDiet(); updateCardioCalc(); }
     if (tab === 'safety') renderSafety();
     if (tab === 'history') renderHistory();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -3023,6 +3201,68 @@ window.APP_DATA = {
       const id = swapBtn.dataset.swap;
       state.swapped[id] = !state.swapped[id];
       saveState();
+      return renderWorkout();
+    }
+
+    if (e.target.closest('#openCalcBtn')) {
+      document.getElementById('plateModal').classList.add('open');
+      renderPlateCalc();
+      return;
+    }
+    if (e.target.closest('#closeCalcBtn') || e.target.id === 'plateModal') {
+      document.getElementById('plateModal').classList.remove('open');
+      return;
+    }
+    const cmBtn = e.target.closest('#calcModeToggle .seg-btn');
+    if (cmBtn) {
+      calcMode = cmBtn.dataset.cmode;
+      renderPlateCalc();
+      return;
+    }
+
+    if (e.target.closest('#quickFillPrevBtn')) {
+      const prog = DATA.programs[state.program];
+      const day = prog.days.find((d) => d.id === state.dayId);
+      let count = 0;
+      day.exercises.forEach((ex) => {
+        const prev = state.prevLogs[ex.id];
+        if (prev && prev.length) {
+          state.logs[ex.id] = ensureExerciseLogs(ex).map((cur, idx) => ({
+            w: prev[idx]?.w || cur.w,
+            r: prev[idx]?.r || cur.r,
+            done: false
+          }));
+          count++;
+        }
+      });
+      saveState();
+      renderWorkout();
+      toast(count ? `تمت تعبئة أوزان ${count} تمرين من المرة اللي فاتت ⚡` : 'لا توجد جلسة سابقة محفوظة بعد');
+      return;
+    }
+
+    const addSetBtn = e.target.closest('[data-add-set]');
+    if (addSetBtn) {
+      const id = addSetBtn.dataset.addSet;
+      if (!state.logs[id]) state.logs[id] = [];
+      const last = state.logs[id][state.logs[id].length - 1] || { w: '', r: '', done: false };
+      state.logs[id].push({ w: last.w, r: '', done: false });
+      saveState();
+      return renderWorkout();
+    }
+    const remSetBtn = e.target.closest('[data-rem-set]');
+    if (remSetBtn) {
+      const id = remSetBtn.dataset.remSet;
+      if (state.logs[id] && state.logs[id].length > 1) {
+        state.logs[id].pop();
+        saveState();
+        return renderWorkout();
+      }
+    }
+    const warmBtn = e.target.closest('[data-warmup]');
+    if (warmBtn) {
+      const id = warmBtn.dataset.warmup;
+      openWarmups[id] = !openWarmups[id];
       return renderWorkout();
     }
 
@@ -3234,6 +3474,12 @@ window.APP_DATA = {
     if (e.target.id === 'sessionNote') {
       state.sessionNote = e.target.value;
       saveState();
+    }
+    if (e.target.id === 'calcWeightInput') {
+      renderPlateCalc();
+    }
+    if (['cWalkMin', 'cSpeed', 'cIncline', 'cBikeMin'].includes(e.target.id)) {
+      updateCardioCalc();
     }
   });
 

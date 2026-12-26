@@ -28,6 +28,8 @@
   let workoutStartMs = null;
   let workoutClockTimer = null;
   let deferredInstallPrompt = null;
+  let calcMode = 'hammer';
+  let openWarmups = {};
 
   function loadState() {
     try {
@@ -248,6 +250,52 @@
     return { cls: 'hold', text: `↗ ممتاز! ثبّت الوزن وحاول تزوّد عدة زيادة الجلسة الجاية (المدى: ${ex.repText}).` };
   }
 
+  function buildWarmupHtml(ex, rows) {
+    const firstW = parseFloat(rows[0]?.w) || parseFloat((ex.lastWeight || '').replace(/[^\d.]/g, '')) || 0;
+    if (!firstW) {
+      return `<div class="callout amber">🔥 اكتب وزن الشغل فوق الأول عشان أحسبلك مجموعات التسخين (50% × 8 ثم 75% × 4).</div>`;
+    }
+    const w1 = Math.max(2.5, Math.round((firstW * 0.5) / 2.5) * 2.5);
+    const w2 = Math.max(2.5, Math.round((firstW * 0.75) / 2.5) * 2.5);
+    return `<div class="callout amber"><strong>🔥 تسخين سريع (بدون إجهاد):</strong> 1) ${w1} × 8 عدات خفيفة ← راحة 60ث ← 2) ${w2} × 4 عدات سريعة ← راحة 90ث وابدأ شغل!</div>`;
+  }
+
+  function renderPlateCalc() {
+    const target = parseFloat(document.getElementById('calcWeightInput')?.value) || 0;
+    const out = document.getElementById('calcResult');
+    if (!out) return;
+    document.querySelectorAll('#calcModeToggle .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.cmode === calcMode);
+    });
+    if (target <= 0) {
+      out.innerHTML = '<div class="card-sub">اكتب الوزن المطلوب بالكيلو.</div>';
+      return;
+    }
+    let perSide = calcMode === 'bar' ? (target - 20) / 2 : target;
+    if (calcMode === 'bar' && target < 20) {
+      out.innerHTML = '<div class="callout red">وزن البار لوحده 20 كجم!</div>';
+      return;
+    }
+    const plates = [25, 20, 15, 10, 5, 2.5, 1.25];
+    const chosen = [];
+    let rem = perSide;
+    plates.forEach((p) => {
+      while (rem >= p - 0.001) {
+        chosen.push(p);
+        rem -= p;
+      }
+    });
+    out.innerHTML = `
+      <div class="callout green">
+        <strong>${calcMode === 'bar' ? 'في كل جنب من البار:' : 'تارات الذراع الواحد:'}</strong> ${perSide.toFixed(2).replace(/\.00$/, '')} كجم
+        <div class="plates-row">
+          ${chosen.length ? chosen.map((p) => `<span class="plate-chip">${p} كجم</span>`).join('') : '<span class="card-sub">بار فاضي (20 كجم)</span>'}
+        </div>
+        ${rem > 0.1 ? `<div class="card-sub" style="margin-top:6px;">متبقي كسر بسيط: ${rem.toFixed(2)} كجم</div>` : ''}
+      </div>
+    `;
+  }
+
   // ===== Render Workout Tab (Clean Hevy-Style) =====
   function renderWorkout() {
     const prog = DATA.programs[state.program] || DATA.programs.vol2;
@@ -272,9 +320,12 @@
         <span class="badge emerald">${esc(prog.title)}</span>
       </div>
       <div class="card-sub" style="margin-bottom:10px;">${esc(day.focus)} • ${esc(day.estMin)}</div>
-      <div class="bar-row" style="margin-bottom:0;">
+      <div class="bar-row" style="margin-bottom:8px;">
         <div class="bar-head"><span>تقدم الجلسة</span><strong class="c-emerald">${doneSets} / ${totalSets} مجموعة (${pct}%)</strong></div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="mini-btn" id="quickFillPrevBtn">⚡ تعبئة أوزان المرة اللي فاتت</button>
       </div>
     `;
 
@@ -350,6 +401,15 @@
           </div>
 
           <div class="verdict ${verdict.cls}" id="verdict-${ex.id}">${esc(verdict.text)}</div>
+
+          <div class="mini-action-row">
+            <div style="display:flex;gap:5px;">
+              <button class="mini-btn" data-add-set="${ex.id}">+ مجموعة</button>
+              ${rows.length > 1 ? `<button class="mini-btn" data-rem-set="${ex.id}">− مجموعة</button>` : ''}
+            </div>
+            <button class="mini-btn warm" data-warmup="${ex.id}">🔥 تسخين مقترح</button>
+          </div>
+          ${openWarmups[ex.id] ? buildWarmupHtml(ex, rows) : ''}
 
           <details class="form-details">
             <summary><span>📖 الشرح بالعامية + الأخطاء + فيديو/صورة جيمك</span><span>⌄</span></summary>
@@ -650,6 +710,16 @@
             <div class="hist-body">${esc(o.note)}</div>
           </div>
         `).join('')}
+        <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:8px;">
+          <div class="card-title" style="margin-bottom:6px;"><span>🔥 حاسبة خطواتك وحرق الكارديو اليوم</span></div>
+          <div class="inbody-grid">
+            <input class="text-input" id="cWalkMin" type="number" inputmode="numeric" value="30" placeholder="دقائق المشاية" />
+            <input class="text-input" id="cSpeed" type="number" step="0.5" inputmode="decimal" value="5.0" placeholder="السرعة (مثلاً 5.0)" />
+            <input class="text-input" id="cIncline" type="number" step="1" inputmode="numeric" value="2" placeholder="الإنكلاين (0–3)" />
+            <input class="text-input" id="cBikeMin" type="number" inputmode="numeric" value="0" placeholder="دقائق العجلة الثابتة" />
+          </div>
+          <div id="cardioCalcOut" class="callout green" style="margin-top:8px;"></div>
+        </div>
       </div>
 
       <div class="card">
@@ -706,7 +776,20 @@
 
   // ===== Render History & Export Tab =====
   function renderHistory() {
+    const prKeys = Object.keys(state.bestPRs || {});
     document.getElementById('tab-history').innerHTML = `
+      <div class="card">
+        <div class="card-title"><span>🏆 أرقامك القياسية (PR Hall of Fame)</span><span class="badge amber">${prKeys.length} تمرين</span></div>
+        ${prKeys.length === 0
+          ? '<div class="card-sub">أول ما تحفظ جلسة بالأوزان والعدات هتظهرلك أعلى أرقامك هنا تلقائي!</div>'
+          : prKeys.map((k) => {
+              const p = state.bestPRs[k];
+              const exName = Object.values(DATA.programs).flatMap((pr) => pr.days).flatMap((d) => d.exercises).find((e) => e.id === k)?.name || k;
+              return `<div class="simple-row"><span><strong>${esc(exName)}</strong></span><span class="pr-pill">🏆 ${p.w} × ${p.r} (${esc(p.date || '')})</span></div>`;
+            }).join('')
+        }
+      </div>
+
       <div class="card">
         <div class="card-title">📤 التصدير والمشاركة مع المدرب</div>
         <div class="callout sky"><strong>هل كل تحديث بيتبعتلي أوتوماتيك؟</strong> لا، التطبيق أوفلاين 100% على موبايلك لخصوصيتك — بس ضغطة واحدة على <strong>«📋 نسخ تقريري»</strong> بتجهزلك كل أوزانك وتقييمك وتبعتها في الشات في ثانية!</div>
@@ -813,13 +896,29 @@
     toast('تم حفظ النسخة الاحتياطية 💾');
   }
 
+  function updateCardioCalc() {
+    const out = document.getElementById('cardioCalcOut');
+    if (!out) return;
+    const min = Math.max(0, parseFloat(document.getElementById('cWalkMin')?.value) || 0);
+    const spd = Math.max(0, parseFloat(document.getElementById('cSpeed')?.value) || 0);
+    const inc = Math.max(0, parseFloat(document.getElementById('cIncline')?.value) || 0);
+    const bike = Math.max(0, parseFloat(document.getElementById('cBikeMin')?.value) || 0);
+    const treadKm = (spd * min) / 60;
+    const treadSteps = Math.round(treadKm * 1350);
+    const treadKcal = Math.round(min * (3.5 + spd * 0.7 + inc * 0.85));
+    const bikeKcal = Math.round(bike * 7.5);
+    const baseSteps = 4600; // 2.1km outdoor walk + work/home movement
+    const totalSteps = baseSteps + treadSteps;
+    out.innerHTML = `إجمالي خطواتك اليوم: <strong>~${totalSteps.toLocaleString()} خطوة</strong> • حرق الكارديو: <strong>~${treadKcal + bikeKcal} سعرة</strong>${inc > 4 ? ' <span class="c-rose">(⚠ قلل الإنكلاين لـ 2–3 لحماية الركبة!)</span>' : ''}`;
+  }
+
   // ===== Tab Switching =====
   function switchTab(tab) {
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
     if (tab === 'workout') renderWorkout();
     if (tab === 'eval') renderEval();
-    if (tab === 'diet') renderDiet();
+    if (tab === 'diet') { renderDiet(); updateCardioCalc(); }
     if (tab === 'safety') renderSafety();
     if (tab === 'history') renderHistory();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -856,6 +955,68 @@
       const id = swapBtn.dataset.swap;
       state.swapped[id] = !state.swapped[id];
       saveState();
+      return renderWorkout();
+    }
+
+    if (e.target.closest('#openCalcBtn')) {
+      document.getElementById('plateModal').classList.add('open');
+      renderPlateCalc();
+      return;
+    }
+    if (e.target.closest('#closeCalcBtn') || e.target.id === 'plateModal') {
+      document.getElementById('plateModal').classList.remove('open');
+      return;
+    }
+    const cmBtn = e.target.closest('#calcModeToggle .seg-btn');
+    if (cmBtn) {
+      calcMode = cmBtn.dataset.cmode;
+      renderPlateCalc();
+      return;
+    }
+
+    if (e.target.closest('#quickFillPrevBtn')) {
+      const prog = DATA.programs[state.program];
+      const day = prog.days.find((d) => d.id === state.dayId);
+      let count = 0;
+      day.exercises.forEach((ex) => {
+        const prev = state.prevLogs[ex.id];
+        if (prev && prev.length) {
+          state.logs[ex.id] = ensureExerciseLogs(ex).map((cur, idx) => ({
+            w: prev[idx]?.w || cur.w,
+            r: prev[idx]?.r || cur.r,
+            done: false
+          }));
+          count++;
+        }
+      });
+      saveState();
+      renderWorkout();
+      toast(count ? `تمت تعبئة أوزان ${count} تمرين من المرة اللي فاتت ⚡` : 'لا توجد جلسة سابقة محفوظة بعد');
+      return;
+    }
+
+    const addSetBtn = e.target.closest('[data-add-set]');
+    if (addSetBtn) {
+      const id = addSetBtn.dataset.addSet;
+      if (!state.logs[id]) state.logs[id] = [];
+      const last = state.logs[id][state.logs[id].length - 1] || { w: '', r: '', done: false };
+      state.logs[id].push({ w: last.w, r: '', done: false });
+      saveState();
+      return renderWorkout();
+    }
+    const remSetBtn = e.target.closest('[data-rem-set]');
+    if (remSetBtn) {
+      const id = remSetBtn.dataset.remSet;
+      if (state.logs[id] && state.logs[id].length > 1) {
+        state.logs[id].pop();
+        saveState();
+        return renderWorkout();
+      }
+    }
+    const warmBtn = e.target.closest('[data-warmup]');
+    if (warmBtn) {
+      const id = warmBtn.dataset.warmup;
+      openWarmups[id] = !openWarmups[id];
       return renderWorkout();
     }
 
@@ -1067,6 +1228,12 @@
     if (e.target.id === 'sessionNote') {
       state.sessionNote = e.target.value;
       saveState();
+    }
+    if (e.target.id === 'calcWeightInput') {
+      renderPlateCalc();
+    }
+    if (['cWalkMin', 'cSpeed', 'cIncline', 'cBikeMin'].includes(e.target.id)) {
+      updateCardioCalc();
     }
   });
 

@@ -25,6 +25,7 @@
         </div>
       </div>
       <div class="header-actions">
+        <button class="icon-btn" id="openCalcBtn" title="حاسبة التارات">🧮 تارات</button>
         <button class="icon-btn primary" id="copyReportBtn">📋 تقريري</button>
         <button class="icon-btn" id="installBtn" style="display:none;">📲 تثبيت</button>
       </div>
@@ -113,6 +114,20 @@
 
   <input type="file" id="mediaUploadInput" class="file-input-hidden" accept="image/*,video/*" />
   <input type="file" id="jsonImportInput" class="file-input-hidden" accept=".json,application/json" />
+  <div class="modal-backdrop" id="plateModal">
+    <div class="modal-card">
+      <div class="card-title">
+        <span>🧮 حاسبة التارات (Hammer / بار)</span>
+        <button class="r-btn stop" id="closeCalcBtn">✕</button>
+      </div>
+      <div class="seg-bar" id="calcModeToggle" style="margin-bottom:10px;">
+        <button class="seg-btn active" data-cmode="hammer">جهاز تارات (لكل جنب)</button>
+        <button class="seg-btn" data-cmode="bar">بار 20 كجم (إجمالي)</button>
+      </div>
+      <input class="text-input" id="calcWeightInput" type="number" step="2.5" inputmode="decimal" placeholder="اكتب الوزن المطلوب بالكيلو (مثلاً 45 أو 60)" value="40" />
+      <div id="calcResult" style="margin-top:10px;"></div>
+    </div>
+  </div>
   <div class="toast" id="toast"></div>
 
   <script src="./svg_diagrams.js"></script>
